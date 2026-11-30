@@ -30,7 +30,7 @@
 ### 1.1 你会拿到的文件
 
 ```
-lingxi-ucid-deliverable/
+_lingxi-ucid-deliverable/
 ├── USER-GUIDE.md                     ← 本文档
 ├── README.md                         ← 技术说明与源码依据（维护方查阅）
 ├── V2-PLAN.md                        ← opencode 2.0 / V2 独立方案

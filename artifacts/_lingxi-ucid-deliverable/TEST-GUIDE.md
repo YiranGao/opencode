@@ -24,11 +24,11 @@
 | --- | --- |
 | Python | **3.9+**，零第三方依赖，不用 `pip install` |
 | Node.js | **18+**：跑插件 / 代理 / `--debug-demo` 时需要（脚本要真实启动这两个 `.js` 文件）。只跑 `--only http` 或 `--live` 时可纯 Python |
-| 工作目录 | 建议 `cd artifacts/lingxi-ucid-deliverable` 后执行；脚本按自身所在路径找 `plugin/`、`proxy/` |
+| 工作目录 | 建议 `cd artifacts/_lingxi-ucid-deliverable` 后执行；脚本按自身所在路径找 `plugin/`、`proxy/` |
 | 系统 | Windows / Linux / macOS 均可，输出 UTF-8 |
 
 ```bash
-cd artifacts/lingxi-ucid-deliverable
+cd artifacts/_lingxi-ucid-deliverable
 python --version          # Windows 也可能是 py / python3
 node --version
 ```

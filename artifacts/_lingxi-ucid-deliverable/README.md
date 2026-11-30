@@ -367,7 +367,7 @@ Node 原生 `http` / `https`，零第三方依赖，约 250 行：
 ### 5.4 文件清单
 
 ```
-artifacts/lingxi-ucid-deliverable/
+artifacts/_lingxi-ucid-deliverable/
 ├── README.md                          本说明（维护方 / 技术细节）
 ├── USER-GUIDE.md                      用户版使用说明（含第 9 节静默失败排查）
 ├── V2-PLAN.md                         opencode 2.0 / V2 Session Core 独立方案
@@ -387,7 +387,7 @@ artifacts/lingxi-ucid-deliverable/
 ## 6. 验证
 
 ```bash
-cd artifacts/lingxi-ucid-deliverable
+cd artifacts/_lingxi-ucid-deliverable
 node --check plugin/lingxi-ucid.js
 node --check proxy/ucid-proxy.js
 node verify.mjs
@@ -520,4 +520,4 @@ A：插件默认把查询超时 / 异常 / 缺 ucid / 非法值一律**静默降
 | `{env:VAR}` / `{file:path}` 模板替换；`options.headers` 为 `Record<String,Any>` | `config/variable.ts:33-38`；`config/config.ts:219-226`；`core/src/v1/config/provider.ts:68, 90-124` |
 | v1 SDK 会话方法需 `{ body }` / `{ path, body }` 且类型缺 metadata | `packages/sdk/js/src/gen/sdk.gen.ts:445-454, 489-495`；`gen/types.gen.ts:2082-2092, 2207-2218, 533-560` |
 | V2 `LLM.request` 支持 `http.headers`（最小补丁依据） | `packages/llm/src/schema/options.ts:53-57`；`llm.ts:62-74`；`route/transport/http.ts:88-106`；详见 `V2-PLAN.md` |
-| 插件静默降级、debug 环境变量、strict 抛错传播 | `artifacts/lingxi-ucid-deliverable/plugin/lingxi-ucid.js:64-96`；`packages/opencode/src/plugin/index.ts:282-295` |
+| 插件静默降级、debug 环境变量、strict 抛错传播 | `artifacts/_lingxi-ucid-deliverable/plugin/lingxi-ucid.js:64-96`；`packages/opencode/src/plugin/index.ts:282-295` |
