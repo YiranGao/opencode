@@ -33,3 +33,6 @@ UPCOMING_CHANGELOG.md
 logs/
 *.bun-build
 tsconfig.tsbuildinfo
+
+# WorkBuddy agent memory (local-only)
+.workbuddy/memory/
