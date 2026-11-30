@@ -1,0 +1,27 @@
+{
+  "enabled_providers": ["enterprise-llm"],
+  "provider": {
+    "enterprise-llm": {
+      "name": "Enterprise Intranet LLM Service",
+      "npm": "@ai-sdk/openai-compatible",
+      "models": {
+        "your-model-name": {
+          "name": "Primary coding model",
+          "tool_call": true,
+          "limit": { "output": 128000, "context": 200000 }
+        }
+      },
+      "options": {
+        "baseURL": "http://YOUR_LLM_SERVER:8080/v1",
+        "apiKey": "{env:ENTERPRISE_API_KEY}"
+      }
+    }
+  },
+  "model": "enterprise-llm/your-model-name",
+  "share": "disabled",
+  "autoupdate": false,
+  "plugin": [
+    ["./plugins/lingxi-ucid.js", { "ttlMs": 3000, "strict": false }]
+  ],
+  "$schema": "https://opencode.ai/config.json"
+}
