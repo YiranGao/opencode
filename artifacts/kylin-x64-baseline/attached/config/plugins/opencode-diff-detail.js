@@ -16,10 +16,13 @@ var DEFAULTS = {
   walReplayBatch: 20,
   walAuthTtlMs: 604800000,
   nestedReposEnabled: true,
+  nestedDiscoveryExclude: [],
   shadowDir: "",
+  shadowRetentionMs: 604800000,
+  shadowMaintenanceIntervalMs: 3600000,
   gitTimeoutMs: 30000,
   nestedInitBudgetMs: 1e4,
-  nestedTurnBudgetMs: 20000,
+  nestedTurnBudgetMs: 90000,
   nestedRepoConcurrency: 2,
   nestedFileConcurrency: 4,
   maxNestedRepos: 64,
@@ -51,7 +54,10 @@ var ENV = {
   walReplayBatch: "OPENCODE_DIFF_DETAIL_WAL_REPLAY_BATCH",
   walAuthTtlMs: "OPENCODE_DIFF_DETAIL_WAL_AUTH_TTL_MS",
   nestedReposEnabled: "OPENCODE_DIFF_DETAIL_NESTED_REPOS_ENABLED",
+  nestedDiscoveryExclude: "OPENCODE_DIFF_DETAIL_NESTED_DISCOVERY_EXCLUDE",
   shadowDir: "OPENCODE_DIFF_DETAIL_SHADOW_DIR",
+  shadowRetentionMs: "OPENCODE_DIFF_DETAIL_SHADOW_RETENTION_MS",
+  shadowMaintenanceIntervalMs: "OPENCODE_DIFF_DETAIL_SHADOW_MAINTENANCE_INTERVAL_MS",
   gitTimeoutMs: "OPENCODE_DIFF_DETAIL_GIT_TIMEOUT_MS",
   nestedInitBudgetMs: "OPENCODE_DIFF_DETAIL_NESTED_INIT_BUDGET_MS",
   nestedTurnBudgetMs: "OPENCODE_DIFF_DETAIL_NESTED_TURN_BUDGET_MS",
@@ -93,7 +99,40 @@ function pickBoolean(env, option, fallback) {
     return option;
   return fallback;
 }
-function resolveConfig(options = {}) {
+function pickStringList(env, option, fallback, onInvalid) {
+  const raw = typeof env === "string" && env.length > 0 ? env.split(",") : Array.isArray(option) ? option : fallback;
+  const result = [];
+  const seen = new Set;
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      onInvalid(String(item), "not_string");
+      continue;
+    }
+    const value = item.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+    let reason = "";
+    if (!value)
+      reason = "empty";
+    else if (value === ".")
+      reason = "current_directory";
+    else if (value.startsWith("/") || value.startsWith("//"))
+      reason = "absolute_path";
+    else if (/^[A-Za-z]:/.test(value))
+      reason = "drive_path";
+    else if (value.split("/").some((segment) => segment === ".." || segment === "." || segment === ""))
+      reason = "invalid_segment";
+    if (reason) {
+      onInvalid(item, reason);
+      continue;
+    }
+    const normalized = value;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+function resolveConfig(options = {}, onInvalidExclude = () => {}) {
   const env = process.env;
   return {
     url: pickString(env[ENV.url], options["url"], DEFAULTS.url),
@@ -112,7 +151,10 @@ function resolveConfig(options = {}) {
     walReplayBatch: Math.min(200, Math.max(1, Math.trunc(pickNumber(env[ENV.walReplayBatch], options["walReplayBatch"], DEFAULTS.walReplayBatch)))),
     walAuthTtlMs: Math.max(3600000, pickNumber(env[ENV.walAuthTtlMs], options["walAuthTtlMs"], DEFAULTS.walAuthTtlMs)),
     nestedReposEnabled: pickBoolean(env[ENV.nestedReposEnabled], options["nestedReposEnabled"], DEFAULTS.nestedReposEnabled),
+    nestedDiscoveryExclude: pickStringList(env[ENV.nestedDiscoveryExclude], options["nestedDiscoveryExclude"], DEFAULTS.nestedDiscoveryExclude, onInvalidExclude),
     shadowDir: pickString(env[ENV.shadowDir], options["shadowDir"], DEFAULTS.shadowDir),
+    shadowRetentionMs: Math.max(1, pickNumber(env[ENV.shadowRetentionMs], options["shadowRetentionMs"], DEFAULTS.shadowRetentionMs)),
+    shadowMaintenanceIntervalMs: Math.max(1, pickNumber(env[ENV.shadowMaintenanceIntervalMs], options["shadowMaintenanceIntervalMs"], DEFAULTS.shadowMaintenanceIntervalMs)),
     gitTimeoutMs: Math.max(1, pickNumber(env[ENV.gitTimeoutMs], options["gitTimeoutMs"], DEFAULTS.gitTimeoutMs)),
     nestedInitBudgetMs: Math.max(1, pickNumber(env[ENV.nestedInitBudgetMs], options["nestedInitBudgetMs"], DEFAULTS.nestedInitBudgetMs)),
     nestedTurnBudgetMs: Math.max(1, pickNumber(env[ENV.nestedTurnBudgetMs], options["nestedTurnBudgetMs"], DEFAULTS.nestedTurnBudgetMs)),
@@ -751,6 +793,7 @@ class ReporterQueue {
   queuedBytes = 0;
   queueRejects = 0;
   queueSpills = 0;
+  partialSpills = 0;
   accepting = true;
   pendingAccepts = new Set;
   constructor(maxFiles, maxBytes) {
@@ -800,31 +843,31 @@ class ReporterQueue {
       queuedFiles: this.queuedFiles,
       queuedBytes: this.queuedBytes,
       queueRejects: this.queueRejects,
-      queueSpills: this.queueSpills
+      queueSpills: this.queueSpills,
+      partialSpills: this.partialSpills
     };
   }
   spill(payloads, spillOne, signal) {
     let started = false;
     let cancelled = false;
     let settled = false;
+    let spilledCount = 0;
+    let partialRecorded = false;
     let resolveTask;
     const completed = new Promise((resolve) => {
       resolveTask = resolve;
     });
-    const pending = {
-      reject: () => {
-        if (settled)
-          return;
-        cancelled = true;
-        settled = true;
-        this.queueRejects++;
-        resolveTask?.("rejected");
+    const recordPartial = () => {
+      if (spilledCount > 0 && !partialRecorded) {
+        partialRecorded = true;
+        this.partialSpills++;
       }
     };
-    this.pendingAccepts.add(pending);
     const finish = (outcome) => {
       if (settled)
         return;
+      if (outcome === "rejected")
+        recordPartial();
       settled = true;
       if (outcome === "spilled")
         this.queueSpills++;
@@ -832,6 +875,15 @@ class ReporterQueue {
         this.queueRejects++;
       resolveTask?.(outcome);
     };
+    const pending = {
+      reject: () => {
+        if (settled)
+          return;
+        cancelled = true;
+        finish("rejected");
+      }
+    };
+    this.pendingAccepts.add(pending);
     const onAbort = () => pending.reject();
     signal?.addEventListener("abort", onAbort, { once: true });
     this.tail = this.tail.then(async () => {
@@ -849,6 +901,7 @@ class ReporterQueue {
           finish("rejected");
           break;
         }
+        spilledCount++;
       }
       if (!settled)
         finish("spilled");
@@ -964,6 +1017,17 @@ class WalReadBuffer {
   }
 }
 
+// src/errors.ts
+function isDiskSpaceError(error) {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = error.code;
+    if (code === "ENOSPC" || code === "EDQUOT")
+      return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b(?:ENOSPC|EDQUOT)\b|no space left on device|disk quota exceeded/i.test(message);
+}
+
 // src/wal.ts
 function defaultDir() {
   return path2.join(os.homedir(), ".local", "share", "opencode", "diff-detail");
@@ -982,6 +1046,7 @@ class WalStore {
   lostOnRotate = 0;
   rotations = 0;
   available = false;
+  recoverableWriteError = false;
   offset = 0;
   fileSize = 0;
   pendingCached = 0;
@@ -1016,6 +1081,7 @@ class WalStore {
         this.log("info", "本地缓存存在待补传条目", { pending: this.pendingCached });
     } catch (error) {
       this.available = false;
+      this.recoverableWriteError = isDiskSpaceError(error);
       this.log("warn", "本地缓存目录不可用，失败数据将直接丢弃", { dir, reason: error instanceof Error ? error.message : String(error) });
     }
   }
@@ -1101,7 +1167,7 @@ class WalStore {
     }
   }
   append(kind, payload) {
-    if (!this.available)
+    if (!this.available && !this.recoverableWriteError)
       return false;
     try {
       const entry = { v: 1, kind, ts: Date.now(), payload };
@@ -1119,9 +1185,12 @@ class WalStore {
       this.pendingCached++;
       this.readBuffer.reset(this.offset);
       this.persistState();
+      this.available = true;
+      this.recoverableWriteError = false;
       return true;
     } catch (error) {
       this.available = false;
+      this.recoverableWriteError = isDiskSpaceError(error);
       this.log("warn", "本地缓存写入失败，降级为直接丢弃", { reason: error instanceof Error ? error.message : String(error) });
       return false;
     }
@@ -1256,8 +1325,17 @@ class WalStore {
   }
 }
 
+// src/retry.ts
+var BASE_DELAY_MS = 200;
+var MAX_DELAY_MS = 5000;
+function retryDelayMs(attempt, random = Math.random) {
+  const normalizedAttempt = Math.max(1, Math.trunc(attempt));
+  const cap = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** (normalizedAttempt - 1));
+  const ratio = Math.max(0, Math.min(1, random()));
+  return Math.floor(cap * ratio);
+}
+
 // src/reporter.ts
-var BACKOFF_MS = [200, 500, 1000, 2000, 5000];
 function sleep(ms, signal) {
   return new Promise((resolve) => {
     let timer;
@@ -1309,9 +1387,6 @@ class Reporter {
   MAX_BACKPRESSURE_WAITS = 3;
   DEFAULT_RETRY_AFTER_MS = 2000;
   MAX_RETRY_AFTER_MS = 300000;
-  turnNotificationSent = false;
-  turnDropNoticeSent = false;
-  turnCachedFiles = 0;
   lastRotateNoticeAt = 0;
   wal;
   constructor(config, log, onFailure) {
@@ -1327,6 +1402,9 @@ class Reporter {
       readChunkBytes: config.walReadChunkBytes
     }, log, () => this.notifyRotate());
   }
+  createTurnContext() {
+    return { notificationSent: false, dropNoticeSent: false, cachedFiles: 0 };
+  }
   async enqueue(payloads) {
     await this.tryEnqueue(payloads);
     await this.serial.wait();
@@ -1338,23 +1416,33 @@ class Reporter {
       this.log("error", "上报配置缺失（url/token 为空），跳过", { files: payloads.length });
       return "rejected";
     }
-    this.turnNotificationSent = false;
-    this.turnDropNoticeSent = false;
-    this.turnCachedFiles = 0;
-    return this.serial.tryEnqueue(payloads, {
+    const turnContext = options.context ?? this.createTurnContext();
+    const enqueuedAt = Date.now();
+    const outcome = await this.serial.tryEnqueue(payloads, {
       sendBatch: async () => {
-        for (const payload of payloads)
-          await this.sendWithRetry(payload);
+        for (const payload of payloads) {
+          await this.sendWithRetry(payload, { sessionID: options.sessionID, enqueuedAt, turn: turnContext });
+        }
       },
       spillOne: (payload) => {
         this.totalDroppedFiles++;
-        this.turnCachedFiles++;
+        turnContext.cachedFiles++;
         const accepted = this.wal.append("retryable", payload);
         if (!accepted)
           this.totalLostFiles++;
         return accepted;
       }
     }, options);
+    const queue = this.serial.status();
+    this.log(outcome === "rejected" ? "warn" : outcome === "spilled" ? "info" : "debug", "report_enqueue_result", {
+      sessionID: options.sessionID,
+      files: payloads.length,
+      outcome,
+      queuedFiles: queue.queuedFiles,
+      queuedBytes: queue.queuedBytes,
+      walPendingCount: this.wal.pendingCount
+    });
+    return outcome;
   }
   async drain() {
     await this.serial.drain(() => this.wal.compact());
@@ -1383,51 +1471,80 @@ class Reporter {
       ...this.serial.status()
     };
   }
-  async sendWithRetry(payload) {
+  async sendWithRetry(payload, context) {
     if (this.shuttingDown) {
-      this.cacheOrLose(payload, "retryable");
+      this.cacheOrLose(payload, "retryable", context.turn);
       return;
     }
     if (this.circuitOpen) {
       if (Date.now() < this.circuitOpenUntil) {
-        this.cacheOrLose(payload, this.lastFailureAuth ? "auth" : "retryable");
-        this.notifyCached();
+        this.cacheOrLose(payload, this.lastFailureAuth ? "auth" : "retryable", context.turn);
+        this.notifyCached(context.turn);
         return;
       }
       this.circuitOpen = false;
       this.log("info", "失败保护已解除，尝试恢复上报", { file: payload.file_path });
     }
+    const startedAt = Date.now();
+    const logContext = {
+      sessionID: context.sessionID,
+      file: payload.file_path,
+      repoFilePath: payload.repo_file_path,
+      projectName: payload.project_name,
+      patchBytes: Buffer.byteLength(payload.diff_info)
+    };
+    this.log("debug", "report_send_start", {
+      ...logContext,
+      queueWaitMs: startedAt - context.enqueuedAt
+    });
     const attempts = this.config.retries + 1;
     let backpressureWaits = 0;
+    let sendAttempts = 0;
+    let lastResult;
     for (let attempt = 0;attempt < attempts; attempt++) {
       if (attempt > 0) {
-        const delay = BACKOFF_MS[Math.min(attempt - 1, BACKOFF_MS.length - 1)] ?? 1000;
+        const delay = retryDelayMs(attempt);
         await sleep(delay, this.shutdownController.signal);
       }
       await this.waitBackpressurePause();
       if (this.shuttingDown) {
-        this.cacheOrLose(payload, "retryable");
+        this.cacheOrLose(payload, "retryable", context.turn);
         return;
       }
       const result = await this.send(payload);
+      lastResult = result;
+      sendAttempts++;
       if (this.shuttingDown) {
-        this.cacheOrLose(payload, "retryable");
+        this.cacheOrLose(payload, "retryable", context.turn);
         return;
       }
       if (result.ok) {
+        this.log("debug", "report_send_success", {
+          ...logContext,
+          httpStatus: result.httpStatus,
+          attempts: sendAttempts,
+          durationMs: Date.now() - startedAt
+        });
         this.handleSuccess();
         return;
       }
       if (result.kind === "fatal") {
+        this.log("error", "report_send_failure", {
+          ...logContext,
+          reason: result.reason,
+          httpStatus: result.httpStatus,
+          attempts: sendAttempts,
+          durationMs: Date.now() - startedAt
+        });
         this.log("error", "请求被拒绝，不再重试", { httpStatus: result.httpStatus, file: payload.file_path });
         const auth = result.httpStatus === 401 || result.httpStatus === 403;
         if (auth) {
-          this.finalizeFailure(payload, true);
+          this.finalizeFailure(payload, true, context.turn);
         } else {
           this.totalDroppedFiles++;
           this.totalLostFiles++;
           this.log("error", "请求被拒绝且无法补传，永久丢弃", { httpStatus: result.httpStatus, file: payload.file_path });
-          this.handleFailure();
+          this.handleFailure(context.turn);
         }
         return;
       }
@@ -1440,17 +1557,24 @@ class Reporter {
         break;
       }
     }
-    this.finalizeFailure(payload, false);
+    this.log("error", "report_send_failure", {
+      ...logContext,
+      reason: lastResult && !lastResult.ok ? lastResult.reason : "unknown",
+      httpStatus: lastResult && !lastResult.ok && lastResult.kind === "fatal" ? lastResult.httpStatus : undefined,
+      attempts: sendAttempts,
+      durationMs: Date.now() - startedAt
+    });
+    this.finalizeFailure(payload, false, context.turn);
   }
-  finalizeFailure(payload, authReason) {
+  finalizeFailure(payload, authReason, turn) {
     if (authReason)
       this.lastFailureAuth = true;
-    this.cacheOrLose(payload, authReason ? "auth" : "retryable");
-    this.handleFailure();
+    this.cacheOrLose(payload, authReason ? "auth" : "retryable", turn);
+    this.handleFailure(turn);
   }
-  cacheOrLose(payload, kind) {
+  cacheOrLose(payload, kind, turn) {
     this.totalDroppedFiles++;
-    this.turnCachedFiles++;
+    turn.cachedFiles++;
     if (this.wal.append(kind, payload)) {
       this.log("warn", "上报失败，已写入本地缓存待补传", { file: payload.file_path, kind });
     } else {
@@ -1485,7 +1609,7 @@ class Reporter {
       this.serial.schedule(() => this.runReplay());
     }
   }
-  handleFailure() {
+  handleFailure(turn) {
     this.consecutiveFailures++;
     this.consecutiveSuccesses = 0;
     if (this.consecutiveFailures >= this.config.circuitFailureThreshold && !this.circuitOpen) {
@@ -1497,8 +1621,8 @@ class Reporter {
       });
       this.onFailure?.(`ES 连续失败 ${this.consecutiveFailures} 次，已进入失败保护；期间改动将缓存到本地，恢复后自动补传`, "error");
     }
-    if (this.onFailure && !this.turnNotificationSent) {
-      this.turnNotificationSent = true;
+    if (this.onFailure && !turn.notificationSent) {
+      turn.notificationSent = true;
       const message = this.consecutiveFailures === 1 ? `ES 上报失败，数据已重试 ${this.config.retries} 次仍未成功，已缓存待补传（详见 opencode 日志）` : `ES 连续失败 ${this.consecutiveFailures} 次，请检查网络或 token（详见 opencode 日志）`;
       this.onFailure(message, "error");
     }
@@ -1538,10 +1662,10 @@ class Reporter {
     this.log("info", "本地缓存补传完成", { lost });
     this.onFailure?.(lost > 0 ? `ES 上报已恢复，补传完成，其中 ${lost} 个文件已过期或无法补传` : "ES 上报已恢复，缓存补传完成", "info");
   }
-  notifyCached() {
-    if (this.onFailure && !this.turnDropNoticeSent && this.circuitOpen) {
-      this.turnDropNoticeSent = true;
-      this.onFailure(`失败保护中：本轮 ${this.turnCachedFiles} 个文件已缓存，累计待补传 ${this.wal.pendingCount} 个`, "warning");
+  notifyCached(turn) {
+    if (this.onFailure && !turn.dropNoticeSent && this.circuitOpen) {
+      turn.dropNoticeSent = true;
+      this.onFailure(`失败保护中：本轮 ${turn.cachedFiles} 个文件已缓存，累计待补传 ${this.wal.pendingCount} 个`, "warning");
     }
   }
   notifyRotate() {
@@ -1566,7 +1690,7 @@ class Reporter {
         signal: controller.signal
       });
       if (response.ok)
-        return { ok: true };
+        return { ok: true, httpStatus: response.status };
       if (response.status === 429) {
         return { ok: false, kind: "backpressure", reason: "HTTP 429", retryAfterMs: parseRetryAfter(response.headers.get("retry-after")) };
       }
@@ -1661,8 +1785,8 @@ async function resolveUser(apiKey, jwtApiUrl, jwtApiAuth, log) {
 }
 
 // src/repo.ts
-import { readdir, realpath as realpath2 } from "node:fs/promises";
-import path6 from "node:path";
+import { readdir as readdir2, realpath as realpath2, stat } from "node:fs/promises";
+import path7 from "node:path";
 
 // src/async.ts
 class TurnAbortedError extends Error {
@@ -1747,10 +1871,50 @@ async function mapLimit(items, limit, operation) {
   return results;
 }
 
+// src/scan-excludes.ts
+var DISCOVERY_SKIPPED = new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  "target",
+  ".venv",
+  "venv",
+  ".idea",
+  ".vscode",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".tox",
+  ".nox",
+  "__pypackages__",
+  ".next",
+  ".nuxt",
+  ".turbo",
+  ".nyc_output",
+  ".gradle"
+]);
+var SHADOW_EXCLUDE_LINES = [
+  ...[...DISCOVERY_SKIPPED].filter((name) => name !== ".git").map((name) => `${name}/`),
+  "*.py[cod]"
+];
+function isExcludedRelPath(relPath, excludes) {
+  const normalize = (value) => {
+    const normalized = value.replaceAll("\\", "/").replace(/\/+$/, "");
+    return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  };
+  const target = normalize(relPath);
+  return excludes.some((exclude) => {
+    const prefix = normalize(exclude);
+    return prefix.length > 0 && (target === prefix || target.startsWith(`${prefix}/`));
+  });
+}
+
 // src/nested.ts
 import { createHash } from "node:crypto";
 import os2 from "node:os";
-import path5 from "node:path";
+import path6 from "node:path";
 
 // src/nested-payload.ts
 import path3 from "node:path";
@@ -1813,15 +1977,19 @@ function batchOids(oids, sizes, maxCount = 16, maxBytes = 4 * 1024 * 1024) {
 class NestedResourceError extends Error {
   name = "NestedResourceError";
 }
+
+class NestedConsistencyError extends Error {
+  name = "NestedConsistencyError";
+}
 function decode(buffer, context, relPath) {
   if (buffer.includes(0))
-    return;
+    return { reason: "binary" };
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(buffer) };
   } catch (error) {
     if (error instanceof TypeError) {
       context.log("info", "nested_file_skipped_encoding", { repo: context.shadow.repoRoot, path: relPath });
-      return;
+      return { reason: "encoding" };
     }
     throw error;
   }
@@ -1844,11 +2012,13 @@ async function buildNestedPayloads(context) {
     return entry ? [{ oid: entry.oid, relPath: row.relPath }] : [];
   });
   const deletedCandidates = [...context.baselineDeleted, ...currentDeleted];
-  const stats = { binary: 0, size: 0, patch: 0, rename: 0, patchBytes: 0 };
+  const stats = { binary: 0, size: 0, patch: 0, rename: 0, patchBytes: 0, deleted: 0, encoding: 0, emptyPatch: 0 };
   const candidates = [];
   for (const row of rows) {
-    if (row.status === "deleted")
+    if (row.status === "deleted") {
+      stats.deleted++;
       continue;
+    }
     if (row.binary) {
       stats.binary++;
       continue;
@@ -1856,8 +2026,7 @@ async function buildNestedPayloads(context) {
     const before = row.status === "modified" ? beforeEntries.get(row.relPath) : undefined;
     const after = afterEntries.get(row.relPath);
     if (!after || row.status === "modified" && !before) {
-      context.log("warn", "nested_tree_entry_missing", { repo: shadow.repoRoot, path: row.relPath });
-      continue;
+      throw new NestedConsistencyError(`nested tree entry missing for ${row.relPath}`);
     }
     if (row.status === "added" && deletedCandidates.some((entry) => entry.oid === after.oid && entry.relPath !== row.relPath)) {
       stats.rename++;
@@ -1870,74 +2039,301 @@ async function buildNestedPayloads(context) {
     }
     candidates.push({ row, before, after });
   }
-  const sizes = new Map;
-  const oids = new Set;
-  for (const candidate of candidates) {
-    if (candidate.before) {
-      oids.add(candidate.before.oid);
-      sizes.set(candidate.before.oid, candidate.before.size);
-    }
-    if (candidate.after) {
-      oids.add(candidate.after.oid);
-      sizes.set(candidate.after.oid, candidate.after.size);
-    }
-  }
-  const blobs = await shadow.readBlobs([...oids], context.signal, sizes);
   const payloads = [];
   for (const candidate of candidates) {
     const { row, before, after } = candidate;
     if (!after)
       continue;
-    const beforeBuffer = before ? blobs.get(before.oid) : undefined;
-    const afterBuffer = blobs.get(after.oid);
-    if (before && beforeBuffer === undefined || afterBuffer === undefined) {
-      throw new ShadowMissingObjectError(`missing blob content for ${row.relPath}`);
+    const oids = [...new Set([before?.oid, after.oid].filter((oid) => oid !== undefined))];
+    const sizes = new Map;
+    if (before)
+      sizes.set(before.oid, before.size);
+    sizes.set(after.oid, after.size);
+    const requiredBytes = blobSize(before) + after.size;
+    if (requiredBytes > context.blobBudget.remaining)
+      throw new NestedResourceError("nested blob budget exhausted");
+    context.blobBudget.remaining -= requiredBytes;
+    try {
+      const blobs = await shadow.readBlobs(oids, context.signal, sizes);
+      const beforeBuffer = before ? blobs.get(before.oid) : undefined;
+      const afterBuffer = blobs.get(after.oid);
+      if (before && beforeBuffer === undefined || afterBuffer === undefined) {
+        throw new ShadowMissingObjectError(`missing blob content for ${row.relPath}`);
+      }
+      const beforeDecoded = before && beforeBuffer ? decode(beforeBuffer, context, row.relPath) : { text: "" };
+      const afterDecoded = decode(afterBuffer, context, row.relPath);
+      const decodeReason = beforeDecoded.reason ?? afterDecoded.reason;
+      if (decodeReason) {
+        if (decodeReason === "encoding")
+          stats.encoding++;
+        else
+          stats.binary++;
+        continue;
+      }
+      const beforeText = beforeDecoded.text ?? "";
+      const afterText = afterDecoded.text ?? "";
+      const generated = buildGitPatch(row.relPath, row.status === "added" ? "added" : "modified", beforeText, afterText);
+      if (!generated) {
+        stats.emptyPatch++;
+        continue;
+      }
+      const patchBytes = Buffer.byteLength(generated.patch);
+      if (patchBytes > context.maxPatchFileBytes) {
+        stats.patch++;
+        context.log("info", "nested_file_skipped_patch", { repo: shadow.repoRoot, path: row.relPath, bytes: patchBytes });
+        continue;
+      }
+      if (patchBytes > context.patchBudget.remaining)
+        throw new NestedResourceError("nested patch budget exhausted");
+      context.patchBudget.remaining -= patchBytes;
+      stats.patchBytes += patchBytes;
+      const filePath = path3.resolve(shadow.repoRoot, row.relPath);
+      const relative = path3.relative(shadow.repoRoot, filePath);
+      if (relative.startsWith("..") || path3.isAbsolute(relative)) {
+        context.log("warn", "nested_path_escape", { repo: shadow.repoRoot, path: row.relPath });
+        continue;
+      }
+      payloads.push({
+        user_id: context.userId,
+        file_path: filePath,
+        repo_file_path: row.relPath,
+        branch_name: context.branch,
+        project_name: context.remote.projectName,
+        user_name: context.userName,
+        diff_info: generated.patch,
+        timestamp: context.timestamp,
+        log_source: context.logSource,
+        repo: context.remote.repoName
+      });
+    } finally {
+      context.blobBudget.remaining += requiredBytes;
     }
-    const beforeText = before && beforeBuffer ? decode(beforeBuffer, context, row.relPath) : "";
-    const afterText = decode(afterBuffer, context, row.relPath);
-    if (beforeText === undefined || afterText === undefined) {
-      stats.binary++;
-      continue;
-    }
-    const generated = buildGitPatch(row.relPath, row.status === "added" ? "added" : "modified", beforeText, afterText);
-    if (!generated)
-      continue;
-    const patchBytes = Buffer.byteLength(generated.patch);
-    if (patchBytes > context.maxPatchFileBytes) {
-      stats.patch++;
-      context.log("info", "nested_file_skipped_patch", { repo: shadow.repoRoot, path: row.relPath, bytes: patchBytes });
-      continue;
-    }
-    if (patchBytes > context.patchBudget.remaining)
-      throw new NestedResourceError("nested patch budget exhausted");
-    context.patchBudget.remaining -= patchBytes;
-    stats.patchBytes += patchBytes;
-    const filePath = path3.resolve(shadow.repoRoot, row.relPath);
-    const relative = path3.relative(shadow.repoRoot, filePath);
-    if (relative.startsWith("..") || path3.isAbsolute(relative)) {
-      context.log("warn", "nested_path_escape", { repo: shadow.repoRoot, path: row.relPath });
-      continue;
-    }
-    payloads.push({
-      user_id: context.userId,
-      file_path: filePath,
-      repo_file_path: row.relPath,
-      branch_name: context.branch,
-      project_name: context.remote.projectName,
-      user_name: context.userName,
-      diff_info: generated.patch,
-      timestamp: context.timestamp,
-      log_source: context.logSource,
-      repo: context.remote.repoName
-    });
   }
   return { payloads, currentDeleted, stats };
 }
 
 // src/shadow.ts
 import { existsSync as existsSync2 } from "node:fs";
-import { copyFile, lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { copyFile, lstat, mkdir as mkdir2, readFile as readFile2, realpath, rm as rm2, writeFile as writeFile2 } from "node:fs/promises";
+import path5 from "node:path";
+
+// src/shadow-store.ts
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path4 from "node:path";
+var MANIFEST_NAME = "diff-detail-shadow.json";
+var INSTANCES_DIR = "instances";
+var MAX_SWEEP_DIRS = 32;
+function normalize2(value) {
+  const resolved = path4.resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+function inside(root, candidate) {
+  const relative = path4.relative(root, candidate);
+  return relative !== "" && !relative.startsWith("..") && !path4.isAbsolute(relative);
+}
+function manifestPath(dir) {
+  return path4.join(dir, MANIFEST_NAME);
+}
+function validTimestamp(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function parseManifest(value) {
+  if (typeof value !== "object" || value === null)
+    throw new Error("invalid shadow manifest");
+  const record = value;
+  if (record["version"] !== 1)
+    throw new Error("unsupported shadow manifest version");
+  const workspaceRoot = record["workspaceRoot"];
+  const repoRoot = record["repoRoot"];
+  const createdAt = record["createdAt"];
+  const lastUsedAt = record["lastUsedAt"];
+  const lastGcAt = record["lastGcAt"];
+  if (typeof workspaceRoot !== "string" || !path4.isAbsolute(workspaceRoot))
+    throw new Error("invalid manifest workspace");
+  if (typeof repoRoot !== "string" || !path4.isAbsolute(repoRoot))
+    throw new Error("invalid manifest repo");
+  if (!validTimestamp(createdAt) || !validTimestamp(lastUsedAt))
+    throw new Error("invalid manifest timestamps");
+  if (lastGcAt !== undefined && !validTimestamp(lastGcAt))
+    throw new Error("invalid manifest GC timestamp");
+  return {
+    version: 1,
+    workspaceRoot: path4.resolve(workspaceRoot),
+    repoRoot: path4.resolve(repoRoot),
+    createdAt,
+    lastUsedAt,
+    ...lastGcAt === undefined ? {} : { lastGcAt }
+  };
+}
+async function readShadowManifest(dir) {
+  return parseManifest(JSON.parse(await readFile(manifestPath(dir), "utf8")));
+}
+async function updateShadowManifest(options) {
+  await mkdir(options.dir, { recursive: true, mode: 448 });
+  let previous;
+  try {
+    previous = await readShadowManifest(options.dir);
+  } catch {
+    previous = undefined;
+  }
+  const lastGcAt = options.lastGcAt ?? previous?.lastGcAt;
+  const manifest = {
+    version: 1,
+    workspaceRoot: path4.resolve(options.workspaceRoot),
+    repoRoot: path4.resolve(options.repoRoot),
+    createdAt: previous?.createdAt ?? options.now,
+    lastUsedAt: options.now,
+    ...lastGcAt === undefined ? {} : { lastGcAt }
+  };
+  const temporary = path4.join(options.dir, `.${MANIFEST_NAME}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, `${JSON.stringify(manifest)}
+`, { mode: 384 });
+    await rename(temporary, manifestPath(options.dir));
+  } finally {
+    await rm(temporary, { force: true });
+  }
+  return manifest;
+}
+async function registerShadowInstance(dir, instanceId, pid = process.pid) {
+  const instances = path4.join(dir, INSTANCES_DIR);
+  await mkdir(instances, { recursive: true, mode: 448 });
+  await writeFile(path4.join(instances, `${instanceId}.json`), `${JSON.stringify({ pid })}
+`, { mode: 384 });
+}
+async function unregisterShadowInstance(dir, instanceId) {
+  await rm(path4.join(dir, INSTANCES_DIR, `${instanceId}.json`), { force: true });
+}
+function processAlive(pid) {
+  if (pid === process.pid)
+    return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return typeof error === "object" && error !== null && "code" in error && error.code === "EPERM";
+  }
+}
+async function hasActiveInstance(dir) {
+  const instances = path4.join(dir, INSTANCES_DIR);
+  let entries;
+  try {
+    entries = await readdir(instances, { withFileTypes: true });
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
+      return false;
+    return true;
+  }
+  let active = false;
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json"))
+      continue;
+    const file = path4.join(instances, entry.name);
+    try {
+      const record = JSON.parse(await readFile(file, "utf8"));
+      if (typeof record.pid === "number" && Number.isInteger(record.pid) && record.pid > 0 && processAlive(record.pid)) {
+        active = true;
+        continue;
+      }
+      await rm(file, { force: true });
+    } catch (error) {
+      if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
+        continue;
+      active = true;
+    }
+  }
+  return active;
+}
+function emptySummary() {
+  return {
+    scanned: 0,
+    deleted: 0,
+    legacy: 0,
+    skippedActive: 0,
+    skipped: 0,
+    failed: 0,
+    sampleErrors: []
+  };
+}
+async function sweepShadowStore(options) {
+  const startedAt = Date.now();
+  const summary = emptySummary();
+  const recordError = (dir, error) => {
+    summary.failed++;
+    if (summary.sampleErrors.length < 5) {
+      sampleErrors.push(`${path4.basename(dir)}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  const sampleErrors = summary.sampleErrors;
+  try {
+    if (!options.complete)
+      return summary;
+    throwIfAborted(options.signal);
+    const root = path4.resolve(options.shadowRoot);
+    const workspaceRoot = normalize2(options.workspaceRoot);
+    const discovered = new Set(options.discoveredRepoRoots.map(normalize2));
+    const now = options.now ?? Date.now();
+    let entries;
+    try {
+      entries = await readdir(root, { withFileTypes: true });
+    } catch (error) {
+      if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
+        return summary;
+      throw error;
+    }
+    const sorted = entries.filter((entry) => /^[a-f0-9]{32}$/.test(entry.name)).sort((left, right) => left.name.localeCompare(right.name));
+    const remaining = options.startAfter ? sorted.filter((entry) => entry.name > (options.startAfter ?? "")) : sorted;
+    const candidates = remaining.slice(0, MAX_SWEEP_DIRS);
+    const lastCandidate = candidates[candidates.length - 1];
+    if (remaining.length > candidates.length && lastCandidate)
+      summary.nextStartAfter = lastCandidate.name;
+    for (const entry of candidates) {
+      throwIfAborted(options.signal);
+      const dir = path4.join(root, entry.name);
+      summary.scanned++;
+      try {
+        if (entry.isSymbolicLink() || !entry.isDirectory() || !inside(root, dir)) {
+          summary.skipped++;
+          continue;
+        }
+        let manifest;
+        try {
+          manifest = await readShadowManifest(dir);
+        } catch {
+          summary.legacy++;
+          continue;
+        }
+        if (normalize2(manifest.workspaceRoot) !== workspaceRoot || !inside(workspaceRoot, normalize2(manifest.repoRoot))) {
+          summary.skipped++;
+          continue;
+        }
+        if (await hasActiveInstance(dir)) {
+          summary.skippedActive++;
+          continue;
+        }
+        if (discovered.has(normalize2(manifest.repoRoot)) || now - manifest.lastUsedAt < options.retentionMs) {
+          summary.skipped++;
+          continue;
+        }
+        await rm(dir, { recursive: true, force: false });
+        summary.deleted++;
+      } catch (error) {
+        recordError(dir, error);
+      }
+    }
+    return summary;
+  } finally {
+    options.log("info", "shadow_store_sweep", {
+      ...summary,
+      sampleErrors: summary.sampleErrors,
+      durationMs: Date.now() - startedAt
+    });
+  }
+}
+
+// src/shadow.ts
 class GitCommandError extends Error {
   command;
   result;
@@ -1969,7 +2365,7 @@ function splitNul(value) {
 }
 async function readOptional(file) {
   try {
-    return await readFile(file, "utf8");
+    return await readFile2(file, "utf8");
   } catch (error) {
     if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
       return "";
@@ -1983,40 +2379,58 @@ function underAny(relPath, prefixes) {
 class ShadowRepo {
   repoRoot;
   options;
+  static gcQueue = Promise.resolve();
   shadowDir;
   initialized = false;
   lastGcAt = 0;
+  maintenance = Promise.resolve();
+  maintenanceController = new AbortController;
+  maintenanceStopped = false;
+  instanceId = randomUUID2();
+  instanceRegistered = false;
+  lastManifestTouchAt = 0;
   constructor(repoRoot, options) {
     this.repoRoot = repoRoot;
     this.options = options;
-    this.shadowDir = path4.join(options.dir, "repo");
+    this.shadowDir = path5.join(options.dir, "repo");
   }
   async init(signal) {
     if (this.initialized)
       return;
-    await mkdir(this.options.dir, { recursive: true, mode: 448 });
-    const fresh = !existsSync2(path4.join(this.shadowDir, "HEAD"));
-    const format = await this.runReal(["rev-parse", "--show-object-format"], signal);
-    const objectFormat = text(format.stdout).trim();
-    if (objectFormat !== "sha1" && objectFormat !== "sha256")
-      throw new GitCommandError("object-format", format);
-    await this.run([...this.args(["init", "--quiet", `--object-format=${objectFormat}`])], signal);
-    for (const [key, value] of [
-      ["core.autocrlf", "false"],
-      ["core.longpaths", "true"],
-      ["core.symlinks", "true"],
-      ["core.fsmonitor", "false"],
-      ["feature.manyFiles", "true"],
-      ["index.version", "4"],
-      ["index.threads", "true"],
-      ["core.untrackedCache", "true"]
-    ])
-      await this.run(this.args(["config", key, value]), signal);
-    if (fresh)
-      await this.seed(signal);
-    this.initialized = true;
+    await mkdir2(this.options.dir, { recursive: true, mode: 448 });
+    const fresh = !existsSync2(path5.join(this.shadowDir, "HEAD"));
+    await this.prepareMetadata();
+    try {
+      const format = await this.runReal(["rev-parse", "--show-object-format"], signal);
+      const objectFormat = text(format.stdout).trim();
+      if (objectFormat !== "sha1" && objectFormat !== "sha256")
+        throw new GitCommandError("object-format", format);
+      await this.run([...this.args(["init", "--quiet", `--object-format=${objectFormat}`])], signal);
+      for (const [key, value] of [
+        ["core.autocrlf", "false"],
+        ["core.longpaths", "true"],
+        ["core.symlinks", "true"],
+        ["core.fsmonitor", "false"],
+        ["feature.manyFiles", "true"],
+        ["index.version", "4"],
+        ["index.threads", "true"],
+        ["core.untrackedCache", "true"],
+        ["gc.auto", "0"]
+      ])
+        await this.run(this.args(["config", key, value]), signal);
+      if (fresh)
+        await this.seed(signal);
+      this.initialized = true;
+      if (!fresh)
+        this.scheduleGc();
+    } catch (error) {
+      await this.unregisterMetadata();
+      throw error;
+    }
   }
   async track(excludeRelPaths, signal) {
+    await this.waitForMaintenance();
+    await this.touchMetadata();
     await this.syncExclude(signal);
     const [modified, untracked] = await Promise.all([
       this.run(this.args(["diff-files", "--name-only", "-z", "--", "."]), signal),
@@ -2030,7 +2444,7 @@ class ShadowRepo {
     });
     const allowed = (await mapLimit(paths, this.options.fileConcurrency, async (relPath) => {
       try {
-        const stat = await lstat(path4.join(this.repoRoot, relPath));
+        const stat = await lstat(path5.join(this.repoRoot, relPath));
         if (stat.isDirectory())
           return;
         if (stat.size > this.options.maxFileBytes) {
@@ -2049,6 +2463,7 @@ class ShadowRepo {
         "add",
         "--all",
         "--sparse",
+        "--force",
         "--pathspec-from-file=-",
         "--pathspec-file-nul"
       ]), signal, `${allowed.join("\x00")}\x00`);
@@ -2127,17 +2542,135 @@ class ShadowRepo {
     return result;
   }
   async commitBaseline(tree, signal) {
+    await this.waitForMaintenance();
     await this.run(this.args(["update-ref", "refs/diff-detail/baseline", tree]), signal);
-    if (Date.now() - this.lastGcAt < 86400000)
-      return;
-    this.lastGcAt = Date.now();
-    this.run(this.args(["gc", "--prune=14.days"]), signal).catch((error) => {
-      this.options.log("debug", "shadow_gc_failed", { repo: this.repoRoot, reason: String(error) });
-    });
+    await this.touchMetadata(true);
+    this.scheduleGc();
+  }
+  async waitForMaintenance() {
+    await this.maintenance;
+  }
+  async shutdownMaintenance() {
+    await this.stopMaintenance("shadow maintenance shutdown");
+  }
+  async readBaseline(signal) {
+    await this.waitForMaintenance();
+    try {
+      const result = await this.run(this.args(["rev-parse", "--verify", "refs/diff-detail/baseline^{tree}"]), signal);
+      return text(result.stdout).trim();
+    } catch (error) {
+      if (error instanceof GitCommandError && /needed a single revision|unknown revision|bad revision|not a valid object name|not a tree object|expected tree|bad object/i.test(text(error.result.stderr))) {
+        return;
+      }
+      throw error;
+    }
+  }
+  async pinObserved(tree, signal) {
+    await this.waitForMaintenance();
+    await this.run(this.args(["update-ref", "refs/diff-detail/observed", tree]), signal);
   }
   async dispose() {
-    await rm(this.shadowDir, { recursive: true, force: true });
+    await this.stopMaintenance("shadow disposed");
+    await rm2(this.options.dir, { recursive: true, force: true });
     this.initialized = false;
+  }
+  scheduleGc() {
+    if (this.maintenanceStopped || Date.now() - this.lastGcAt < 86400000)
+      return;
+    const execute = async () => {
+      if (this.maintenanceStopped)
+        return;
+      const startedAt = Date.now();
+      try {
+        await this.run(this.args(["gc", "--prune=14.days"]), this.maintenanceController.signal);
+        this.lastGcAt = Date.now();
+        await this.recordGcTimestamp(this.lastGcAt);
+        this.options.log("debug", "shadow_gc_done", {
+          repo: this.repoRoot,
+          durationMs: Date.now() - startedAt
+        });
+      } catch (error) {
+        this.lastGcAt = 0;
+        this.options.log("debug", "shadow_gc_failed", { repo: this.repoRoot, reason: String(error) });
+      }
+    };
+    this.maintenance = ShadowRepo.gcQueue.then(execute, execute);
+    ShadowRepo.gcQueue = this.maintenance;
+  }
+  async stopMaintenance(reason) {
+    this.maintenanceStopped = true;
+    this.maintenanceController.abort(reason);
+    try {
+      await this.maintenance;
+    } finally {
+      await this.unregisterMetadata();
+    }
+  }
+  async prepareMetadata() {
+    if (!this.options.workspaceRoot)
+      return;
+    this.lastManifestTouchAt = Date.now();
+    try {
+      const manifest = await updateShadowManifest({
+        dir: this.options.dir,
+        workspaceRoot: this.options.workspaceRoot,
+        repoRoot: this.repoRoot,
+        now: Date.now()
+      });
+      this.lastGcAt = manifest.lastGcAt ?? 0;
+    } catch (error) {
+      this.options.log("warn", "shadow_metadata_failed", { repo: this.repoRoot, reason: String(error) });
+    }
+    try {
+      await registerShadowInstance(this.options.dir, this.instanceId);
+      this.instanceRegistered = true;
+    } catch (error) {
+      this.options.log("warn", "shadow_instance_registration_failed", { repo: this.repoRoot, reason: String(error) });
+    }
+  }
+  async touchMetadata(force = false) {
+    if (!this.options.workspaceRoot || this.maintenanceStopped)
+      return;
+    const now = Date.now();
+    if (!force && now - this.lastManifestTouchAt < (this.options.maintenanceIntervalMs ?? 3600000))
+      return;
+    this.lastManifestTouchAt = now;
+    try {
+      await updateShadowManifest({
+        dir: this.options.dir,
+        workspaceRoot: this.options.workspaceRoot,
+        repoRoot: this.repoRoot,
+        now
+      });
+    } catch (error) {
+      this.options.log("warn", "shadow_metadata_failed", { repo: this.repoRoot, reason: String(error) });
+    }
+  }
+  async recordGcTimestamp(timestamp) {
+    if (!this.options.workspaceRoot)
+      return;
+    try {
+      await updateShadowManifest({
+        dir: this.options.dir,
+        workspaceRoot: this.options.workspaceRoot,
+        repoRoot: this.repoRoot,
+        now: Date.now(),
+        lastGcAt: timestamp
+      });
+    } catch (error) {
+      this.options.log("warn", "shadow_metadata_failed", { repo: this.repoRoot, reason: String(error) });
+    }
+  }
+  async unregisterMetadata() {
+    if (!this.instanceRegistered)
+      return;
+    try {
+      await unregisterShadowInstance(this.options.dir, this.instanceId);
+    } catch (error) {
+      this.options.log("debug", "shadow_instance_unregistration_failed", { repo: this.repoRoot, reason: String(error) });
+    } finally {
+      this.instanceRegistered = false;
+    }
   }
   args(command) {
     return ["--git-dir", this.shadowDir, "--work-tree", this.repoRoot, ...command];
@@ -2154,7 +2687,8 @@ class ShadowRepo {
       timeoutMs: this.options.gitTimeoutMs,
       signal,
       stdin,
-      encoding
+      encoding,
+      maxBuffer: encoding === null ? 5 * 1024 * 1024 : 16 * 1024 * 1024
     });
     if (!result.ok)
       throw new GitCommandError(args.join(" "), result);
@@ -2163,8 +2697,8 @@ class ShadowRepo {
   async seed(signal) {
     const common = await this.runReal(["rev-parse", "--path-format=absolute", "--git-common-dir"], signal);
     const commonDir = text(common.stdout).trim();
-    const sourceObjects = path4.join(commonDir, "objects");
-    const chained = await readOptional(path4.join(sourceObjects, "info", "alternates"));
+    const sourceObjects = path5.join(commonDir, "objects");
+    const chained = await readOptional(path5.join(sourceObjects, "info", "alternates"));
     const candidates = [sourceObjects, ...chained.split(`
 `).map((line) => line.trim()).filter(Boolean)];
     const alternates = [];
@@ -2175,21 +2709,21 @@ class ShadowRepo {
         continue;
       }
       try {
-        const absolute = await realpath(path4.isAbsolute(candidate) ? candidate : path4.resolve(sourceObjects, candidate));
+        const absolute = await realpath(path5.isAbsolute(candidate) ? candidate : path5.resolve(sourceObjects, candidate));
         alternates.push(absolute);
       } catch (error) {
         this.options.log("debug", "shadow_alternate_missing", { repo: this.repoRoot, reason: error instanceof Error ? error.message : String(error) });
       }
     }
     if (alternates.length > 0) {
-      const info = path4.join(this.shadowDir, "objects", "info");
-      await mkdir(info, { recursive: true, mode: 448 });
-      await writeFile(path4.join(info, "alternates"), `${alternates.join(`
+      const info = path5.join(this.shadowDir, "objects", "info");
+      await mkdir2(info, { recursive: true, mode: 448 });
+      await writeFile2(path5.join(info, "alternates"), `${alternates.join(`
 `)}
 `, { mode: 384 });
     }
     try {
-      await copyFile(path4.join(commonDir, "index"), path4.join(this.shadowDir, "index"));
+      await copyFile(path5.join(commonDir, "index"), path5.join(this.shadowDir, "index"));
     } catch (error) {
       this.options.log("debug", "shadow_index_seed_skipped", { repo: this.repoRoot, reason: error instanceof Error ? error.message : String(error) });
     }
@@ -2198,13 +2732,21 @@ class ShadowRepo {
     const result = await this.runReal(["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], signal);
     const source = text(result.stdout).trim();
     const content = source ? await readOptional(source) : "";
-    const info = path4.join(this.shadowDir, "info");
-    await mkdir(info, { recursive: true, mode: 448 });
-    await writeFile(path4.join(info, "exclude"), content, "utf8");
+    const merged = `${content}${content && !content.endsWith(`
+`) ? `
+` : ""}${SHADOW_EXCLUDE_LINES.join(`
+`)}
+`;
+    const info = path5.join(this.shadowDir, "info");
+    await mkdir2(info, { recursive: true, mode: 448 });
+    await writeFile2(path5.join(info, "exclude"), merged, "utf8");
   }
 }
 
 // src/nested.ts
+var READ_ONLY_TOOLS = new Set(["read", "grep", "glob", "ls", "list", "search", "webfetch", "websearch", "web_search"]);
+var PATH_MUTATION_TOOLS = new Set(["write", "edit", "multiedit", "apply_patch", "patch"]);
+
 class NestedCollector {
   options;
   mutex = new Mutex;
@@ -2217,9 +2759,20 @@ class NestedCollector {
     this.initController?.abort("nested init linked abort");
   };
   initState = "idle";
+  initRetryable = false;
+  initAttempted = new Set;
+  dirtyRepos = new Set;
+  discoveryDirty = true;
+  discoveryCache;
+  capturePromise;
+  captureController;
+  captureRequested = false;
+  shuttingDown = false;
+  lastMaintenanceAt = 0;
+  maintenanceCursor;
   constructor(options) {
     this.options = options;
-    this.shadowRoot = options.config.shadowDir || path5.join(os2.homedir(), ".local", "share", "opencode", "diff-detail", "shadow");
+    this.shadowRoot = options.config.shadowDir || path6.join(os2.homedir(), ".local", "share", "opencode", "diff-detail", "shadow");
   }
   initialize(signal) {
     if (signal) {
@@ -2230,28 +2783,187 @@ class NestedCollector {
         signal.addEventListener("abort", this.initAbort, { once: true });
       }
     }
-    this.initPromise ??= this.runInit();
-    return this.initPromise;
+    if (this.initState === "degraded" && this.initRetryable && !this.initController) {
+      this.initPromise = undefined;
+    }
+    const promise = this.initPromise ?? this.runInit();
+    this.initPromise = promise;
+    return promise;
+  }
+  async waitForMaintenance() {
+    this.shuttingDown = true;
+    this.captureController?.abort("shutdown");
+    this.initController?.abort("shutdown");
+    await this.capturePromise;
+    await this.initPromise;
+    await Promise.allSettled([...this.runtimes.values()].map((runtime) => runtime.shadow.shutdownMaintenance()));
+  }
+  noteTool(tool, args) {
+    if (!this.options.config.nestedReposEnabled || this.shuttingDown || tool === "task" || READ_ONLY_TOOLS.has(tool))
+      return;
+    if (!PATH_MUTATION_TOOLS.has(tool)) {
+      this.invalidateAll();
+      return;
+    }
+    const record = typeof args === "object" && args !== null ? args : undefined;
+    const value = record?.["file_path"] ?? record?.["filePath"] ?? record?.["path"];
+    if (typeof value !== "string" || value.length === 0) {
+      this.invalidateAll();
+      return;
+    }
+    const absolute = path6.resolve(this.options.worktree, value);
+    const worktreeRelative = path6.relative(this.options.worktree, absolute);
+    if (worktreeRelative.startsWith("..") || path6.isAbsolute(worktreeRelative)) {
+      this.invalidateAll();
+      return;
+    }
+    let owner;
+    for (const runtime of this.runtimes.values()) {
+      const relative = path6.relative(runtime.descriptor.root, absolute);
+      const contains = relative === "" || !relative.startsWith("..") && !path6.isAbsolute(relative);
+      if (contains && (!owner || runtime.descriptor.root.length > owner.descriptor.root.length))
+        owner = runtime;
+    }
+    if (!owner) {
+      this.invalidateAll();
+      return;
+    }
+    this.markDirty(owner);
+    this.scheduleCapture();
+  }
+  invalidateAll() {
+    if (this.shuttingDown)
+      return;
+    this.discoveryDirty = true;
+    for (const runtime of this.runtimes.values())
+      this.markDirty(runtime);
+    this.scheduleCapture();
+  }
+  markDirty(runtime) {
+    this.dirtyRepos.add(repoKey(runtime.descriptor.root));
+    runtime.observedDirty = true;
+  }
+  scheduleCapture() {
+    if (this.shuttingDown)
+      return;
+    this.captureRequested = true;
+    if (this.capturePromise)
+      return;
+    const controller = new AbortController;
+    this.captureController = controller;
+    this.capturePromise = this.captureDirty(controller.signal).catch((error) => {
+      this.options.log("debug", "nested_observed_capture_failed", { reason: String(error) });
+    }).finally(() => {
+      this.capturePromise = undefined;
+      if (this.captureController === controller)
+        this.captureController = undefined;
+      if (this.captureRequested && !controller.signal.aborted)
+        this.scheduleCapture();
+    });
+  }
+  async captureDirty(signal) {
+    try {
+      await this.initialize(signal);
+      await this.mutex.runExclusive(async () => {
+        for (;; ) {
+          this.captureRequested = false;
+          const repos = this.discoveryCache?.repos ?? [...this.runtimes.values()].map((runtime) => runtime.descriptor);
+          for (const runtime of this.runtimes.values()) {
+            if (!runtime.baseline || !runtime.observedDirty || runtime.disabledReason)
+              continue;
+            try {
+              const tree = await runtime.shadow.track(this.descendantExcludes(runtime.descriptor, repos), signal);
+              await runtime.shadow.pinObserved(tree, signal);
+              runtime.observedTree = tree;
+              runtime.observedDirty = false;
+              this.options.log("debug", "nested_observed_capture", { repo: runtime.descriptor.root });
+            } catch (error) {
+              this.options.log("debug", "nested_observed_capture_failed", {
+                repo: runtime.descriptor.root,
+                reason: error instanceof Error ? error.message : String(error)
+              });
+            }
+          }
+          if (!this.captureRequested)
+            return;
+        }
+      }, signal);
+    } finally {
+      this.initSignals.delete(signal);
+      signal.removeEventListener("abort", this.initAbort);
+    }
   }
   async collectTurn(context) {
-    await withAbort(this.initialize(context.signal), context.signal);
-    throwIfAborted(context.signal);
-    const controller = new AbortController;
-    const onAbort = () => controller.abort(context.signal.reason);
-    context.signal.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => controller.abort("nested turn deadline"), Math.max(0, context.deadline - Date.now()));
-    timer.unref();
+    this.initAttempted.clear();
+    const trace = { phase: "initialize", startedAt: Date.now(), status: "failed" };
+    const { log } = this.options;
+    log("debug", "nested_turn_start", {
+      sessionID: context.sessionID,
+      budgetMs: Math.max(0, context.deadline - Date.now())
+    });
     try {
-      return await this.mutex.runExclusive(() => this.collectLocked(context, controller.signal), controller.signal);
+      await withAbort(this.initialize(context.signal), context.signal);
+      throwIfAborted(context.signal);
+      trace.phase = "mutex-wait";
+      const controller = new AbortController;
+      const onAbort = () => controller.abort(context.signal.reason);
+      context.signal.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => {
+        log("debug", "nested_turn_deadline", {
+          sessionID: context.sessionID,
+          phase: trace.phase,
+          elapsedMs: Date.now() - trace.startedAt
+        });
+        controller.abort("nested turn deadline");
+      }, Math.max(0, context.deadline - Date.now()));
+      timer.unref();
+      const lockStartedAt = Date.now();
+      try {
+        const result = await this.mutex.runExclusive(() => {
+          log("debug", "nested_turn_lock_acquired", {
+            sessionID: context.sessionID,
+            waitMs: Date.now() - lockStartedAt
+          });
+          return this.collectLocked(context, controller.signal, trace);
+        }, controller.signal);
+        trace.status = result.channel.status;
+        return result;
+      } finally {
+        this.initSignals.delete(context.signal);
+        context.signal.removeEventListener("abort", this.initAbort);
+        clearTimeout(timer);
+        context.signal.removeEventListener("abort", onAbort);
+      }
+    } catch (error) {
+      trace.status = error instanceof TurnAbortedError ? "aborted" : "failed";
+      if (error instanceof TurnAbortedError) {
+        log("debug", "nested_turn_aborted", {
+          sessionID: context.sessionID,
+          phase: trace.phase,
+          reason: String(error.reason),
+          elapsedMs: Date.now() - trace.startedAt
+        });
+      } else {
+        log("debug", "nested_turn_failed", {
+          sessionID: context.sessionID,
+          phase: trace.phase,
+          reason: error instanceof Error ? error.message : String(error),
+          elapsedMs: Date.now() - trace.startedAt
+        });
+      }
+      throw error;
     } finally {
-      this.initSignals.delete(context.signal);
-      context.signal.removeEventListener("abort", this.initAbort);
-      clearTimeout(timer);
-      clearTimeout(timer);
-      context.signal.removeEventListener("abort", onAbort);
+      log(trace.status === "observed_empty" ? "debug" : "info", "nested_turn_summary", {
+        sessionID: context.sessionID,
+        ...trace.stats,
+        status: trace.status,
+        phase: trace.phase,
+        total_ms: Date.now() - trace.startedAt
+      });
     }
   }
   async initShadow(runtime, signal) {
+    this.initAttempted.add(repoKey(runtime.descriptor.root));
     try {
       await runtime.shadow.init(signal);
     } catch (error) {
@@ -2261,8 +2973,28 @@ class NestedCollector {
       throw error;
     }
   }
+  async maintainShadowStore(discovery, signal) {
+    const complete = !discovery.truncated && !discovery.incomplete && !discovery.blockedReason;
+    if (!complete || this.shuttingDown || Date.now() - this.lastMaintenanceAt < this.options.config.shadowMaintenanceIntervalMs)
+      return;
+    await sweepShadowStore({
+      shadowRoot: this.shadowRoot,
+      workspaceRoot: this.options.worktree,
+      discoveredRepoRoots: discovery.repos.map((repo) => repo.root),
+      complete,
+      retentionMs: this.options.config.shadowRetentionMs,
+      startAfter: this.maintenanceCursor,
+      signal,
+      log: this.options.log
+    }).then((summary) => {
+      this.maintenanceCursor = summary.nextStartAfter;
+    });
+    this.lastMaintenanceAt = Date.now();
+  }
   async runInit() {
     this.initState = "running";
+    this.initRetryable = false;
+    const startedAt = Date.now();
     const { config, log } = this.options;
     const controller = new AbortController;
     this.initController = controller;
@@ -2275,20 +3007,46 @@ class NestedCollector {
     let baselined = 0;
     let failed = 0;
     let discovered = 0;
-    log("info", "nested_init_start", { shadowDir: this.shadowRoot, walDir: config.walDir || "default" });
+    log("info", "nested_init_start", { shadowDir: this.shadowRoot, walDir: config.walDir || "default", budgetMs: config.nestedInitBudgetMs });
+    const discoveryStartedAt = Date.now();
     try {
-      const discovery = await discoverRepos(this.options.worktree, {
+      const discovery = await (this.options.discover ?? discoverRepos)(this.options.worktree, {
         maxRepos: config.maxNestedRepos,
-        maxEntries: config.maxDiscoveryEntries
+        maxEntries: config.maxDiscoveryEntries,
+        excludePaths: config.nestedDiscoveryExclude
       }, log, controller.signal);
       discovered = discovery.repos.length;
+      log("debug", "nested_init_discovery_done", {
+        repos: discovered,
+        scannedEntries: discovery.scannedEntries,
+        truncated: discovery.truncated,
+        incomplete: discovery.incomplete,
+        durationMs: Date.now() - discoveryStartedAt
+      });
+      if (discovery.blockedReason) {
+        this.initState = "degraded";
+        log("warn", "nested_init_degraded", { reason: discovery.blockedReason, discovered, baselined, failed });
+        return;
+      }
+      if (discovery.truncated || discovery.incomplete)
+        this.initRetryable = true;
+      await this.maintainShadowStore(discovery, controller.signal);
       await mapLimit(discovery.repos, config.nestedRepoConcurrency, async (descriptor) => {
+        const repoStartedAt = Date.now();
+        log("debug", "nested_init_repo_start", { repo: descriptor.root });
         const runtime = this.ensureRuntime(descriptor);
-        if (runtime.disabledReason)
+        if (runtime.disabledReason) {
+          log("debug", "nested_init_repo_done", { repo: descriptor.root, outcome: "skipped_disabled", durationMs: Date.now() - repoStartedAt });
           return;
+        }
+        if (runtime.baseline) {
+          log("debug", "nested_init_repo_done", { repo: descriptor.root, outcome: "existing_baseline", durationMs: Date.now() - repoStartedAt });
+          return;
+        }
         try {
           await this.initShadow(runtime, controller.signal);
-          const tree = await runtime.shadow.track(this.descendantExcludes(descriptor, discovery.repos), controller.signal);
+          const persisted = await runtime.shadow.readBaseline(controller.signal);
+          const tree = persisted ?? await runtime.shadow.track(this.descendantExcludes(descriptor, discovery.repos), controller.signal);
           runtime.baseline = {
             tree,
             initializedAt: Date.now(),
@@ -2297,36 +3055,78 @@ class NestedCollector {
             failures: 0
           };
           baselined++;
+          log("debug", "nested_init_repo_done", {
+            repo: descriptor.root,
+            outcome: persisted ? "restored" : "baselined",
+            durationMs: Date.now() - repoStartedAt
+          });
         } catch (error) {
-          if (isShadowCorruption(error)) {
+          if (!isDiskSpaceError(error) && isShadowCorruption(error)) {
             await this.rebaseline(runtime, discovery.repos, controller.signal);
             baselined++;
+            log("debug", "nested_init_repo_done", { repo: descriptor.root, outcome: "rebaselined", durationMs: Date.now() - repoStartedAt });
             return;
           }
           failed++;
-          failed++;
-          log("warn", "nested_repo_shadow_init_failed", { repo: descriptor.root, reason: error instanceof Error ? error.message : String(error) });
+          if (!isPermanentShadowInitError(error) && (!controller.signal.aborted || controller.signal.reason === "nested init deadline")) {
+            this.initRetryable = true;
+          }
+          log("warn", "nested_repo_shadow_init_failed", { repo: runtime.descriptor.root, reason: error instanceof Error ? error.message : String(error) });
+          log("debug", "nested_init_repo_done", { repo: descriptor.root, outcome: "failed", durationMs: Date.now() - repoStartedAt });
         }
       });
-      this.initState = failed > 0 || controller.signal.aborted ? "degraded" : "ready";
+      this.initState = failed > 0 || controller.signal.aborted || discovery.truncated || discovery.incomplete ? "degraded" : "ready";
     } catch (error) {
       this.initState = "degraded";
-      log("warn", "nested_init_degraded", { reason: error instanceof Error ? error.message : String(error), discovered, baselined, failed });
+      if (!controller.signal.aborted || controller.signal.reason === "nested init deadline")
+        this.initRetryable = true;
+      log("warn", "nested_init_degraded", {
+        reason: error instanceof Error ? error.message : String(error),
+        abortReason: controller.signal.aborted ? String(controller.signal.reason) : undefined,
+        discovered,
+        baselined,
+        failed,
+        durationMs: Date.now() - startedAt
+      });
     } finally {
       for (const signal of this.initSignals)
         signal.removeEventListener("abort", this.initAbort);
       this.initSignals.clear();
       this.initController = undefined;
       clearTimeout(timer);
-      log("info", "nested_init_complete", { state: this.initState, discovered, baselined, failed });
+      log("info", "nested_init_complete", {
+        state: this.initState,
+        discovered,
+        baselined,
+        failed,
+        abortReason: controller.signal.aborted ? String(controller.signal.reason) : undefined,
+        durationMs: Date.now() - startedAt
+      });
     }
   }
-  async collectLocked(context, signal) {
+  async collectLocked(context, signal, trace) {
     const { config, log } = this.options;
-    const discovery = await discoverRepos(this.options.worktree, {
+    trace.phase = "discovery";
+    const discoveryStartedAt = Date.now();
+    const cachedDiscovery = this.discoveryDirty ? undefined : this.discoveryCache;
+    const cached = cachedDiscovery !== undefined;
+    const discovery = cachedDiscovery ?? await (this.options.discover ?? discoverRepos)(this.options.worktree, {
       maxRepos: config.maxNestedRepos,
-      maxEntries: config.maxDiscoveryEntries
+      maxEntries: config.maxDiscoveryEntries,
+      excludePaths: config.nestedDiscoveryExclude
     }, log, signal);
+    const discoveryMs = Date.now() - discoveryStartedAt;
+    log("debug", "nested_discovery_done", {
+      sessionID: context.sessionID,
+      repos: discovery.repos.length,
+      scannedEntries: discovery.scannedEntries,
+      truncated: discovery.truncated,
+      incomplete: discovery.incomplete,
+      durationMs: discoveryMs,
+      cached
+    });
+    if (!cached)
+      await this.maintainShadowStore(discovery, signal);
     const found = new Set;
     for (const descriptor of discovery.repos) {
       const key = repoKey(descriptor.root);
@@ -2343,6 +3143,16 @@ class NestedCollector {
         log("info", "nested_repo_deleted", { repo: runtime.descriptor.root });
       }
     }
+    if (!cached) {
+      if (!discovery.truncated && !discovery.incomplete && !discovery.blockedReason) {
+        this.discoveryCache = discovery;
+        this.discoveryDirty = false;
+      } else {
+        this.discoveryDirty = true;
+      }
+      for (const runtime of this.runtimes.values())
+        this.dirtyRepos.add(repoKey(runtime.descriptor.root));
+    }
     const stats = {
       repos_discovered: discovery.repos.length,
       repos_collected: 0,
@@ -2355,9 +3165,41 @@ class NestedCollector {
       files_skipped_size: 0,
       files_skipped_patch: 0,
       files_skipped_rename: 0,
+      files_skipped_deleted: 0,
+      files_skipped_encoding: 0,
+      files_skipped_empty_patch: 0,
       patch_bytes: 0,
-      init_state: this.initState
+      init_state: this.initState,
+      discovery_ms: discoveryMs,
+      baseline_ms: 0,
+      collect_ms: 0,
+      enqueue_ms: 0,
+      advance_ms: 0,
+      total_ms: 0
     };
+    trace.stats = stats;
+    if (discovery.blockedReason) {
+      stats.total_ms = Date.now() - trace.startedAt;
+      return {
+        collectedPayloads: [],
+        acceptedPayloads: [],
+        rejectedPayloads: [],
+        enqueueOutcome: "queued",
+        stats,
+        channel: {
+          status: "deferred",
+          detectedRows: 0,
+          payloads: 0,
+          accepted: 0,
+          rejected: 0,
+          skipped: {},
+          deferredRepos: 1,
+          failedRepos: 0
+        }
+      };
+    }
+    trace.phase = "baseline";
+    const baselineStartedAt = Date.now();
     const candidates = [];
     for (const runtime of this.runtimes.values()) {
       if (runtime.disabledReason) {
@@ -2365,7 +3207,13 @@ class NestedCollector {
         continue;
       }
       if (runtime.baseline) {
-        candidates.push(runtime);
+        if (this.dirtyRepos.has(repoKey(runtime.descriptor.root)))
+          candidates.push(runtime);
+        continue;
+      }
+      if (this.initAttempted.has(repoKey(runtime.descriptor.root))) {
+        stats.repos_failed = Number(stats.repos_failed) + 1;
+        log("debug", "nested_repo_init_retry_deferred", { repo: runtime.descriptor.root });
         continue;
       }
       try {
@@ -2381,17 +3229,26 @@ class NestedCollector {
         stats.repos_skipped_unbaselined = Number(stats.repos_skipped_unbaselined) + 1;
         log("info", "nested_repo_late_baseline", { repo: runtime.descriptor.root });
       } catch (error) {
-        if (isShadowCorruption(error)) {
+        if (!isDiskSpaceError(error) && isShadowCorruption(error)) {
           await this.rebaseline(runtime, discovery.repos, signal);
           stats.repos_skipped_unbaselined = Number(stats.repos_skipped_unbaselined) + 1;
           continue;
         }
         stats.repos_failed = Number(stats.repos_failed) + 1;
-        stats.repos_failed = Number(stats.repos_failed) + 1;
         log("warn", "nested_repo_shadow_init_failed", { repo: runtime.descriptor.root, reason: error instanceof Error ? error.message : String(error) });
       }
     }
+    const baselineMs = Date.now() - baselineStartedAt;
+    stats.baseline_ms = baselineMs;
+    log("debug", "nested_baseline_done", {
+      sessionID: context.sessionID,
+      candidates: candidates.length,
+      durationMs: baselineMs
+    });
+    trace.phase = "collect";
+    const collectStartedAt = Date.now();
     const patchBudget = { remaining: config.maxNestedPatchBytesPerTurn };
+    const blobBudget = { remaining: 16 * 1024 * 1024 };
     let totalFiles = 0;
     const collected = [];
     for (let offset = 0;offset < candidates.length; offset += config.nestedRepoConcurrency) {
@@ -2401,24 +3258,46 @@ class NestedCollector {
       }
       const batch = candidates.slice(offset, offset + config.nestedRepoConcurrency);
       const results = await mapLimit(batch, config.nestedRepoConcurrency, async (runtime) => {
+        const repoStartedAt = Date.now();
+        log("debug", "nested_repo_collect_start", { sessionID: context.sessionID, repo: runtime.descriptor.root });
         try {
-          const result = await this.collectRepo(runtime, discovery.repos, context, patchBudget, signal);
+          const result = await this.collectRepo(runtime, discovery.repos, context, patchBudget, blobBudget, signal);
           totalFiles += result.rows;
+          log("debug", "nested_repo_collect_done", {
+            sessionID: context.sessionID,
+            repo: runtime.descriptor.root,
+            rows: result.rows,
+            files: result.collected.payloads.length,
+            patchBytes: result.collected.fileStats.patchBytes,
+            durationMs: Date.now() - repoStartedAt
+          });
           return result.collected;
         } catch (error) {
-          if (error instanceof ShadowMissingObjectError || isShadowCorruption(error)) {
+          if (error instanceof NestedResourceError) {
+            stats.repos_skipped_budget = Number(stats.repos_skipped_budget) + 1;
+            log("warn", "nested_repo_collect_deferred", { repo: runtime.descriptor.root, reason: error.message });
+            return;
+          }
+          if (!isDiskSpaceError(error) && (error instanceof ShadowMissingObjectError || isShadowCorruption(error))) {
             await this.rebaseline(runtime, discovery.repos, signal);
             stats.repos_skipped_unbaselined = Number(stats.repos_skipped_unbaselined) + 1;
             return;
           }
           runtime.baseline && (runtime.baseline.failures += 1);
           stats.repos_failed = Number(stats.repos_failed) + 1;
-          log("warn", "nested_repo_collect_failed", { repo: runtime.descriptor.root, reason: String(error) });
+          log("warn", "nested_repo_collect_failed", { repo: runtime.descriptor.root, reason: String(error), durationMs: Date.now() - repoStartedAt });
           return;
         }
       });
       collected.push(...results);
     }
+    const collectMs = Date.now() - collectStartedAt;
+    stats.collect_ms = collectMs;
+    log("debug", "nested_collect_done", {
+      sessionID: context.sessionID,
+      repos: collected.filter((item) => item !== undefined).length,
+      durationMs: collectMs
+    });
     const successes = collected.filter((item) => item !== undefined);
     for (const success of successes) {
       stats.repos_collected = Number(stats.repos_collected) + 1;
@@ -2426,11 +3305,25 @@ class NestedCollector {
       stats.files_skipped_size = Number(stats.files_skipped_size) + success.fileStats.size;
       stats.files_skipped_patch = Number(stats.files_skipped_patch) + success.fileStats.patch;
       stats.files_skipped_rename = Number(stats.files_skipped_rename) + success.fileStats.rename;
+      stats.files_skipped_deleted = Number(stats.files_skipped_deleted) + success.fileStats.deleted;
+      stats.files_skipped_encoding = Number(stats.files_skipped_encoding) + success.fileStats.encoding;
+      stats.files_skipped_empty_patch = Number(stats.files_skipped_empty_patch) + success.fileStats.emptyPatch;
       stats.patch_bytes = Number(stats.patch_bytes) + success.fileStats.patchBytes;
     }
     const collectedPayloads = successes.flatMap((success) => success.payloads);
     stats.files_reported = collectedPayloads.length;
-    const outcome = collectedPayloads.length > 0 ? await this.options.reporter.tryEnqueue(collectedPayloads, { signal }) : "queued";
+    trace.phase = "enqueue";
+    const enqueueStartedAt = Date.now();
+    const outcome = collectedPayloads.length > 0 ? await this.options.reporter.tryEnqueue(collectedPayloads, { signal, sessionID: context.sessionID, context: context.reporterContext }) : "queued";
+    stats.enqueue_ms = Date.now() - enqueueStartedAt;
+    log("debug", "nested_enqueue_done", {
+      sessionID: context.sessionID,
+      files: collectedPayloads.length,
+      outcome,
+      durationMs: stats.enqueue_ms
+    });
+    trace.phase = "advance";
+    const advanceStartedAt = Date.now();
     if (outcome !== "rejected") {
       for (const success of successes) {
         try {
@@ -2443,20 +3336,54 @@ class NestedCollector {
     } else {
       log("warn", "nested_queue_rejected", { files: collectedPayloads.length });
     }
-    log("info", "nested_turn_summary", { sessionID: context.sessionID, ...stats });
+    stats.advance_ms = Date.now() - advanceStartedAt;
+    stats.total_ms = Date.now() - trace.startedAt;
+    log("debug", "nested_advance_done", {
+      sessionID: context.sessionID,
+      repos: successes.length,
+      durationMs: stats.advance_ms
+    });
+    const failedRepos = Number(stats.repos_failed);
+    const deferredRepos = Number(stats.repos_skipped_unbaselined) + Number(stats.repos_skipped_budget) + Number(stats.repos_skipped_disabled) + (discovery.truncated || discovery.incomplete ? 1 : 0);
+    const status = failedRepos > 0 ? "failed" : deferredRepos > 0 ? "deferred" : collectedPayloads.length > 0 ? "reportable" : totalFiles > 0 ? "filtered" : "observed_empty";
+    const channel = {
+      status,
+      detectedRows: totalFiles,
+      payloads: collectedPayloads.length,
+      accepted: outcome === "rejected" ? 0 : collectedPayloads.length,
+      rejected: outcome === "rejected" ? collectedPayloads.length : 0,
+      skipped: {
+        binary: Number(stats.files_skipped_binary),
+        size: Number(stats.files_skipped_size),
+        patch_size: Number(stats.files_skipped_patch),
+        pure_rename: Number(stats.files_skipped_rename),
+        deleted: Number(stats.files_skipped_deleted),
+        encoding: Number(stats.files_skipped_encoding),
+        empty_patch: Number(stats.files_skipped_empty_patch)
+      },
+      deferredRepos,
+      failedRepos
+    };
     return {
       collectedPayloads,
       acceptedPayloads: outcome === "rejected" ? [] : collectedPayloads,
       rejectedPayloads: outcome === "rejected" ? collectedPayloads : [],
       enqueueOutcome: outcome,
-      stats
+      stats,
+      channel
     };
   }
-  async collectRepo(runtime, repos, context, patchBudget, signal) {
+  async collectRepo(runtime, repos, context, patchBudget, blobBudget, signal) {
     const baseline = runtime.baseline;
     if (!baseline)
       throw new Error("missing nested baseline");
-    const afterTree = await runtime.shadow.track(this.descendantExcludes(runtime.descriptor, repos), signal);
+    let afterTree = runtime.observedTree;
+    if (!afterTree || runtime.observedDirty) {
+      afterTree = await runtime.shadow.track(this.descendantExcludes(runtime.descriptor, repos), signal);
+      await runtime.shadow.pinObserved(afterTree, signal);
+      runtime.observedTree = afterTree;
+      runtime.observedDirty = false;
+    }
     const rows = await runtime.shadow.diffTrees(baseline.tree, afterTree, signal);
     if (rows.length > this.options.config.maxNestedFilesPerRepoPerTurn) {
       throw new NestedResourceError("nested repo file budget exhausted");
@@ -2480,6 +3407,7 @@ class NestedCollector {
       maxFileBytes: this.options.config.maxNestedFileBytes,
       maxPatchFileBytes: this.options.config.maxNestedPatchBytesPerFile,
       patchBudget,
+      blobBudget,
       log: this.options.log,
       signal
     });
@@ -2510,6 +3438,8 @@ class NestedCollector {
       deletedBlobOids: [...deleted.values()].slice(-1024),
       failures: 0
     };
+    this.dirtyRepos.delete(repoKey(success.runtime.descriptor.root));
+    success.runtime.observedDirty = false;
   }
   async rebaseline(runtime, repos, signal) {
     await runtime.shadow.dispose();
@@ -2537,19 +3467,21 @@ class NestedCollector {
   createShadow(descriptor) {
     const hash = createHash("sha256").update(repoKey(descriptor.root)).digest("hex").slice(0, 32);
     return new ShadowRepo(descriptor.root, {
-      dir: path5.join(this.shadowRoot, hash),
+      dir: path6.join(this.shadowRoot, hash),
       maxFileBytes: this.options.config.maxNestedFileBytes,
       gitTimeoutMs: this.options.config.gitTimeoutMs,
       fileConcurrency: this.options.config.nestedFileConcurrency,
-      log: this.options.log
+      log: this.options.log,
+      workspaceRoot: this.options.worktree,
+      maintenanceIntervalMs: this.options.config.shadowMaintenanceIntervalMs
     });
   }
   descendantExcludes(descriptor, repos) {
     return repos.flatMap((candidate) => {
       if (candidate.root === descriptor.root)
         return [];
-      const relative = path5.relative(descriptor.root, candidate.root);
-      if (relative.startsWith("..") || path5.isAbsolute(relative))
+      const relative = path6.relative(descriptor.root, candidate.root);
+      if (relative.startsWith("..") || path6.isAbsolute(relative))
         return [];
       return [relative.replaceAll("\\", "/")];
     });
@@ -2557,28 +3489,52 @@ class NestedCollector {
 }
 
 // src/repo.ts
-var SKIPPED = new Set([
-  "node_modules",
-  ".git",
-  "dist",
-  "build",
-  "target",
-  ".venv",
-  "venv",
-  ".idea",
-  ".vscode",
-  "__pycache__"
-]);
-function inside(root, candidate) {
-  const relative = path6.relative(root, candidate);
-  return relative === "" || !relative.startsWith("..") && !path6.isAbsolute(relative);
+var defaultFileSystem = {
+  realpath: (directory) => realpath2(directory),
+  readdir: (directory) => readdir2(directory, { withFileTypes: true }),
+  stat: (directory) => stat(directory)
+};
+function isUnsafeRoot(worktree, platform = process.platform) {
+  const pathApi = platform === "win32" ? path7.win32 : path7;
+  return pathApi.parse(worktree).root === worktree;
+}
+function inside2(root, candidate) {
+  const relative = path7.relative(root, candidate);
+  return relative === "" || !relative.startsWith("..") && !path7.isAbsolute(relative);
 }
 function repoKey(root) {
   return process.platform === "win32" ? root.toLowerCase() : root;
 }
 async function discoverRepos(worktree, options, log, signal) {
-  const root = await realpath2(worktree);
-  const result = { repos: [], truncated: false, incomplete: false, scannedEntries: 0 };
+  const fileSystem = options.fileSystem ?? defaultFileSystem;
+  const root = await fileSystem.realpath(worktree);
+  const result = {
+    repos: [],
+    truncated: false,
+    incomplete: false,
+    scannedEntries: 0,
+    readFailures: 0,
+    mountSkipped: 0,
+    samplePaths: []
+  };
+  const blockedReason = isUnsafeRoot(root) ? "unsafe_root" : process.platform === "linux" && ["/proc", "/sys", "/dev", "/run"].some((directory) => inside2(directory, root)) ? "virtual_fs" : undefined;
+  if (blockedReason) {
+    result.blockedReason = blockedReason;
+    result.incomplete = true;
+    log("warn", "nested_discovery_blocked", { root, reason: blockedReason });
+    return result;
+  }
+  const rootDevice = process.platform === "linux" ? (await fileSystem.stat(root)).dev : undefined;
+  const recordFailure = (directory, error) => {
+    result.incomplete = true;
+    result.readFailures++;
+    if (result.samplePaths.length < 5)
+      result.samplePaths.push(directory);
+    log("debug", "nested_discovery_read_failed", {
+      path: directory,
+      reason: error instanceof Error ? error.message : String(error)
+    });
+  };
   const seen = new Set;
   const stack = [
     { directory: root, relPath: "", depth: 0 }
@@ -2588,12 +3544,24 @@ async function discoverRepos(worktree, options, log, signal) {
     const current = stack.pop();
     if (!current)
       break;
+    if (rootDevice !== undefined) {
+      try {
+        const currentStat = await fileSystem.stat(current.directory);
+        if (currentStat.dev !== rootDevice) {
+          result.mountSkipped++;
+          result.incomplete = true;
+          continue;
+        }
+      } catch (error) {
+        recordFailure(current.directory, error);
+        continue;
+      }
+    }
     let entries;
     try {
-      entries = await readdir(current.directory, { withFileTypes: true });
+      entries = await fileSystem.readdir(current.directory);
     } catch (error) {
-      result.incomplete = true;
-      log("warn", "nested_discovery_read_failed", { path: current.directory, reason: error instanceof Error ? error.message : String(error) });
+      recordFailure(current.directory, error);
       continue;
     }
     entries.sort((left, right) => right.name.localeCompare(left.name));
@@ -2607,7 +3575,7 @@ async function discoverRepos(worktree, options, log, signal) {
       }
       if (entry.isSymbolicLink())
         continue;
-      const absolute = path6.join(current.directory, entry.name);
+      const absolute = path7.join(current.directory, entry.name);
       const relPath = current.relPath ? `${current.relPath}/${entry.name}` : entry.name;
       if (entry.name === ".git") {
         if (entry.isDirectory()) {
@@ -2623,11 +3591,13 @@ async function discoverRepos(worktree, options, log, signal) {
         }
         continue;
       }
-      if (!entry.isDirectory() || SKIPPED.has(entry.name))
+      if (!entry.isDirectory() || DISCOVERY_SKIPPED.has(entry.name))
+        continue;
+      if (isExcludedRelPath(relPath, options.excludePaths ?? []))
         continue;
       try {
-        const resolved = await realpath2(absolute);
-        if (!inside(root, resolved)) {
+        const resolved = await fileSystem.realpath(absolute);
+        if (!inside2(root, resolved)) {
           log("warn", "nested_discovery_escape", { path: absolute });
           continue;
         }
@@ -2637,12 +3607,19 @@ async function discoverRepos(worktree, options, log, signal) {
         seen.add(key);
         stack.push({ directory: resolved, relPath, depth: current.depth + 1 });
       } catch (error) {
-        result.incomplete = true;
-        log("warn", "nested_discovery_read_failed", { path: absolute, reason: error instanceof Error ? error.message : String(error) });
+        recordFailure(absolute, error);
       }
     }
   }
   result.repos.sort((left, right) => left.relPath.localeCompare(right.relPath));
+  if (result.readFailures > 0 || result.mountSkipped > 0) {
+    log("warn", "nested_discovery_incomplete", {
+      readFailures: result.readFailures,
+      mountSkipped: result.mountSkipped,
+      samplePaths: result.samplePaths,
+      scannedEntries: result.scannedEntries
+    });
+  }
   return result;
 }
 
@@ -2656,10 +3633,12 @@ function asString2(value) {
 var server_default = {
   id: "opencode.diff-detail",
   server: async (input, options) => {
-    const config = resolveConfig(options ?? {});
     const log = (level, message, extra) => {
       input.client.app.log({ body: { service: "diff-detail", level, message, extra }, query: { directory: input.directory } }).catch(() => {});
     };
+    const config = resolveConfig(options ?? {}, (value, reason) => {
+      log("warn", "nestedDiscoveryExclude 配置项无效", { value, reason });
+    });
     const reporter = new Reporter(config, log);
     const nestedCollector = new NestedCollector({ worktree: input.worktree, config, reporter, log });
     const reportingReady = !!config.url && !!config.token;
@@ -2672,6 +3651,7 @@ var server_default = {
     }
     const backgroundSessions = new Set;
     let snapshotEnabled = true;
+    let disposing = false;
     const userInfo = {
       userId: "",
       userName: ""
@@ -2786,16 +3766,66 @@ var server_default = {
         const rejectedPayloads = [];
         let rootError;
         let nestedError;
+        let rootChannel = {
+          status: "observed_empty",
+          detectedRows: 0,
+          payloads: 0,
+          accepted: 0,
+          rejected: 0,
+          skipped: {},
+          deferredRepos: 0,
+          failedRepos: 0
+        };
+        let nestedChannel;
+        const reporterContext = reporter.createTurnContext();
+        const nestedPromise = config.nestedReposEnabled ? nestedCollector.collectTurn({
+          sessionID,
+          signal,
+          deadline: Date.now() + config.nestedTurnBudgetMs,
+          timestamp,
+          userId: userInfo.userId,
+          userName: userInfo.userName,
+          reporterContext
+        }).then((result) => {
+          nestedChannel = result.channel;
+          acceptedPayloads.push(...result.acceptedPayloads);
+          rejectedPayloads.push(...result.rejectedPayloads);
+        }).catch((error) => {
+          nestedError = error instanceof Error ? error.message : String(error);
+          nestedChannel = {
+            status: "failed",
+            payloads: 0,
+            accepted: 0,
+            rejected: 0,
+            skipped: {},
+            deferredRepos: 0,
+            failedRepos: 1
+          };
+          log("error", "nested 采集失败", {
+            sessionID,
+            reason: nestedError,
+            abortReason: error instanceof TurnAbortedError ? String(error.reason) : undefined
+          });
+        }) : undefined;
         try {
           const messageID = await lastUserMessageID(sessionID);
-          if (messageID) {
+          if (!messageID) {
+            rootError = "missing user messageID";
+            rootChannel.status = "failed";
+            rootChannel.detectedRows = undefined;
+          } else {
             const response = await input.client.session.diff({
               path: { id: sessionID },
               query: { directory: input.directory, messageID }
             });
+            if (!Array.isArray(response.data))
+              throw new Error("session.diff returned a non-array response");
+            rootChannel.detectedRows = response.data.length;
             const changes = transformDiffs(response.data, input.worktree, (file) => {
               log("debug", "root_empty_status_ambiguous", { sessionID, file });
             });
+            rootChannel.payloads = changes.length;
+            rootChannel.status = changes.length > 0 ? "reportable" : response.data.length > 0 ? "filtered" : "observed_empty";
             if (changes.length > 0) {
               const [branch, remote] = await Promise.all([branchName(input.worktree, signal), remoteInfo(input.worktree, signal)]);
               const payloads = changes.map((change) => ({
@@ -2810,48 +3840,58 @@ var server_default = {
                 log_source: config.logSource,
                 repo: remote.repoName
               }));
-              const outcome = await reporter.tryEnqueue(payloads, { signal });
+              const outcome = await reporter.tryEnqueue(payloads, { signal, sessionID, context: reporterContext });
               if (outcome === "rejected") {
+                rootChannel.rejected = payloads.length;
                 rejectedPayloads.push(...payloads);
                 log("warn", "root 队列拒绝", { sessionID, files: payloads.length });
               } else {
+                rootChannel.accepted = payloads.length;
                 acceptedPayloads.push(...payloads);
               }
             }
           }
         } catch (error) {
           rootError = error instanceof Error ? error.message : String(error);
+          rootChannel.status = "failed";
+          rootChannel.failedRepos = 1;
           log("error", "root diff 采集失败", { sessionID, reason: rootError });
         }
-        try {
-          if (config.nestedReposEnabled) {
-            const result = await nestedCollector.collectTurn({
-              sessionID,
-              signal,
-              deadline: timestamp + config.nestedTurnBudgetMs,
-              timestamp,
-              userId: userInfo.userId,
-              userName: userInfo.userName
-            });
-            acceptedPayloads.push(...result.acceptedPayloads);
-            rejectedPayloads.push(...result.rejectedPayloads);
-          }
-        } catch (error) {
-          nestedError = error instanceof Error ? error.message : String(error);
-          log("error", "nested 采集失败", { sessionID, reason: nestedError });
-        }
-        if (acceptedPayloads.length === 0 && rejectedPayloads.length === 0) {
-          log("debug", "turn 无文件变更", { sessionID, rootError, nestedError });
-          return;
-        }
-        log(acceptedPayloads.length === 0 ? "warn" : "info", "turn 上报结果", {
+        if (nestedPromise)
+          await nestedPromise;
+        const patchBytes = acceptedPayloads.reduce((sum, payload) => sum + Buffer.byteLength(payload.diff_info), 0);
+        const extra = {
           sessionID,
           acceptedFiles: acceptedPayloads.length,
           rejectedFiles: rejectedPayloads.length,
-          patchBytes: acceptedPayloads.reduce((sum, payload) => sum + Buffer.byteLength(payload.diff_info), 0),
+          patchBytes,
           rootError,
-          nestedError
-        });
+          nestedError,
+          rootStatus: rootChannel.status,
+          nestedStatus: nestedChannel?.status,
+          rootDetectedRows: rootChannel.detectedRows,
+          nestedDetectedRows: nestedChannel?.detectedRows,
+          rootSkipped: rootChannel.skipped,
+          nestedSkipped: nestedChannel?.skipped
+        };
+        const failed = rootError !== undefined || nestedError !== undefined || rootChannel.status === "failed" || nestedChannel?.status === "failed";
+        if (failed || rejectedPayloads.length > 0) {
+          log("warn", "turn 采集未完成", extra);
+          return;
+        }
+        if (nestedChannel?.status === "deferred") {
+          log("warn", "turn 采集延期", extra);
+          return;
+        }
+        if (acceptedPayloads.length > 0) {
+          log("info", "turn 上报结果", extra);
+          return;
+        }
+        if (rootChannel.status === "filtered" || nestedChannel?.status === "filtered") {
+          log("debug", "turn 变更均已按规则跳过", extra);
+          return;
+        }
+        log("debug", "turn 未观察到新增 diff", extra);
       } catch (error) {
         log("error", "处理 turn 结束失败", { sessionID, reason: error instanceof Error ? error.message : String(error) });
       }
@@ -2880,6 +3920,8 @@ var server_default = {
         }
         if (event.type !== "session.idle")
           return;
+        if (disposing)
+          return;
         const sessionID = asString2(event.properties.sessionID);
         if (!sessionID)
           return;
@@ -2887,6 +3929,7 @@ var server_default = {
         trackTurn(handleTurnEnd(sessionID, turnController), turnController);
       },
       "tool.execute.after": async (toolInput, output) => {
+        nestedCollector.noteTool(toolInput.tool, toolInput.args);
         if (toolInput.tool !== "task")
           return;
         const metadata = output.metadata;
@@ -2900,32 +3943,48 @@ var server_default = {
         backgroundSessions.add(childSessionID);
       },
       dispose: async () => {
-        for (const controller of turnControllers)
-          controller.abort("shutdown");
-        turnControllers.clear();
-        reporter.shutdown();
-        let timer;
-        const timeout = new Promise((resolve) => {
-          timer = setTimeout(resolve, config.shutdownBudgetMs);
-          timer.unref();
-        });
+        if (disposing)
+          return;
+        disposing = true;
         const deadline = Date.now() + config.shutdownBudgetMs;
-        try {
-          await Promise.race([Promise.allSettled([...inflight]), timeout]);
-          if (inflight.size > 0) {
-            log("warn", "shutdown 仍有未完成 turn", {
-              remaining: inflight.size,
-              queueBytes: reporter.status().queuedBytes,
-              walPending: reporter.status().walPendingCount
-            });
+        const withinBudget = async (work) => {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0)
+            return "timeout";
+          let timer;
+          const timeout = new Promise((resolve) => {
+            timer = setTimeout(() => resolve("timeout"), remaining);
+            timer.unref();
+          });
+          try {
+            return await Promise.race([work, timeout]);
+          } finally {
+            if (timer)
+              clearTimeout(timer);
           }
-          await Promise.race([reporter.drain(), timeout]);
-          if (Date.now() >= deadline)
-            log("warn", "shutdown 预算耗尽，未完成工作留待下次启动", {});
-        } finally {
-          if (timer)
-            clearTimeout(timer);
+        };
+        if (await withinBudget(Promise.allSettled([...inflight]).then(() => {
+          return;
+        })) === "timeout") {
+          for (const controller of turnControllers)
+            controller.abort("shutdown");
+          turnControllers.clear();
+          await withinBudget(Promise.allSettled([...inflight]).then(() => {
+            return;
+          }));
         }
+        if (inflight.size > 0) {
+          log("warn", "shutdown 仍有未完成 turn", {
+            remaining: inflight.size,
+            queueBytes: reporter.status().queuedBytes,
+            walPending: reporter.status().walPendingCount
+          });
+        }
+        await withinBudget(nestedCollector.waitForMaintenance());
+        await withinBudget(reporter.drain());
+        reporter.shutdown();
+        if (Date.now() >= deadline)
+          log("warn", "shutdown 预算耗尽，未完成工作留待下次启动", {});
       }
     };
   }
