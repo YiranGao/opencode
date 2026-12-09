@@ -33,6 +33,8 @@ LINGXI CODE CLI - 企业内网离线版 v1.18.18 (macOS)
   OPENCODE_LLM_TIMING_MODE      - LLM 耗时统计方式（默认: fetch）
   OPENCODE_OTLP_ENDPOINT        - OTLP 接收地址（默认: http://localhost:4318）
   OPENCODE_OTLP_PROTOCOL        - OTLP 协议（默认: http/json）
+  OPENCODE_TRACE_PREFIX         - span 名称前缀（默认: lingxicode.）
+  OPENCODE_ATTRIBUTE_PREFIX     - 内建 span 属性键前缀（默认: lingxicode.）
   OPENCODE_DIFF_DETAIL_ENABLED  - 启用代码差异统计插件（默认: true）
   ENTERPRISE_API_KEY            - 内网 LLM 服务 API Key
 
